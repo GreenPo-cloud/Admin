@@ -13,7 +13,7 @@ import math
 import os
 import queue
 import re
-import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -40,6 +40,7 @@ REQUIRED_PACKAGES = [
     ("pdfplumber", "pdfplumber"),
     ("PIL", "Pillow"),
     ("playwright", "playwright"),
+    ("portalocker", "portalocker"),
     ("pyautogui", "PyAutoGUI"),
     ("pypdf", "pypdf"),
     ("pygame", "pygame"),
@@ -52,6 +53,7 @@ REQUIRED_PACKAGES = [
     ("serial", "pyserial"),
     ("watchdog", "watchdog"),
     ("win32event", "pywin32"),
+    ("zeroconf", "zeroconf>=0.147,<1"),
 ]
 
 for required_module, required_package in REQUIRED_PACKAGES:
@@ -82,7 +84,7 @@ from watchdog.observers import Observer
 
 BASE_DIR = Path(__file__).resolve().parent
 SETTINGS_PATH = BASE_DIR / "Admin_settings.json"
-CURRENT_VERSION = "3.20"
+CURRENT_VERSION = "3.22"
 RAW_REPOSITORY_URL = (
     "https://raw.githubusercontent.com/GreenPo-cloud/Admin/refs/heads/main"
 )
@@ -121,6 +123,10 @@ class FinishOrderValidationError(RuntimeError):
 STATISTICS_ANY_ORDER_PATTERN = re.compile(r"(?<!\S)#\d+(?=\s|$)")
 UPS_TRACKING_PATTERN = re.compile(r"^1ZR", re.IGNORECASE)
 PACKETA_TRACKING_PATTERN = re.compile(r"^Z\d{5,}(?=\s|$)", re.IGNORECASE)
+PDF_TRACKING_PATTERN = re.compile(
+    r"(?<!\S)(?:1ZR[A-Z0-9]+|Z[0-9]{5,})(?=[\u2610\s-]|$)",
+    re.IGNORECASE,
+)
 STATISTICS_DELIVERY_ALIASES = {
     "ups": "UPS",
     "zasilkovna": "Packeta",
@@ -134,6 +140,7 @@ CHANGE_LABEL_SOURCE_PATTERN = re.compile(
 )
 
 COMPANION_FILES = {
+    "autochecker_network.py": f"{RAW_REPOSITORY_URL}/autochecker_network.py",
     "ReadPush.py": READ_PUSH_URL,
     "FinishOrders.py": FINISH_ORDERS_URL,
     "pattern.png": PATTERN_URL,
@@ -174,9 +181,10 @@ SETTINGS_DEFAULTS = {
         },
     },
     "NETWORK": {
-        "downloads": r"\\GREENPO\Downloads",
-        "photos": r"\\GREENPO\Photo",
-        "statistics": r"\\GREENPO\Statistik2",
+        "token": "",
+        "server_id": "",
+        "client_id": "",
+        "timeout_seconds": 15.0,
     },
     "NOTIFICATION_BOT": {
         "enabled": True,
@@ -644,7 +652,7 @@ class AdminApp:
         self.observer: Observer | None = None
         self.threads: list[threading.Thread] = []
         self.print_lock = threading.Lock()
-        self.statistics_lock = threading.Lock()
+        self.network_clients = threading.local()
         self.audio: dict[str, pygame.mixer.Sound] = {}
         self.finish_orders_active = False
         self.finish_orders_lock = threading.Lock()
@@ -912,41 +920,23 @@ class AdminApp:
     def normalized_customer_name(value: str) -> str:
         return " ".join(value.split()).casefold()
 
-    def read_finish_statistics(self, statistics_path: Path) -> list[str]:
-        """Read shared statistics with bounded retries for transient SMB locks."""
-        configuration = self.settings.get("FINISH_ORDERS", {})
-        retries = int(configuration.get("statistics_read_retries", 3))
-        attempts = retries + 1
-        retry_delay = float(
-            configuration.get("statistics_read_retry_delay", 0.5)
-        )
-        if retries < 0:
-            raise ValueError("statistics_read_retries cannot be negative")
-        if retry_delay < 0:
-            raise ValueError("statistics_read_retry_delay cannot be negative")
+    def read_finish_statistics(self, filename: str) -> list[str]:
+        from autochecker_network import NetworkAPIError, NetworkUnavailableError
 
+        configuration = self.settings["FINISH_ORDERS"]
+        attempts = max(0, int(configuration["statistics_read_retries"])) + 1
+        delay = max(0.0, float(configuration["statistics_read_retry_delay"]))
         for attempt in range(1, attempts + 1):
             try:
-                return statistics_path.read_text(
-                    encoding="utf-8-sig"
-                ).splitlines()
-            except OSError as error:
-                if attempt >= attempts:
-                    raise RuntimeError(
-                        f"Cannot read finish statistics {statistics_path} "
-                        f"after {attempts} attempts: {error}"
-                    ) from error
-                print(
-                    f"! Finish statistics is temporarily unavailable "
-                    f"(attempt {attempt}/{attempts}); retrying in "
-                    f"{retry_delay:g} seconds"
-                )
-                if self.finish_orders_cancel_event.wait(retry_delay):
-                    raise RuntimeError(
-                        "Statistics read cancelled by Space"
-                    ) from error
-
-        raise RuntimeError("Statistics read failed unexpectedly")
+                return self.fetch_statistics_lines(filename)
+            except (NetworkUnavailableError, NetworkAPIError) as error:
+                if attempt == attempts or (
+                    isinstance(error, NetworkAPIError) and error.status < 500
+                ):
+                    raise
+                print(f"! Cannot read statistics ({attempt}/{attempts}): {error}")
+                if self.finish_orders_cancel_event.wait(delay):
+                    raise RuntimeError("Statistics read cancelled by Space") from error
 
     def validate_finish_order(
         self,
@@ -954,8 +944,8 @@ class AdminApp:
         part_number: int,
     ) -> dict:
         """Validate one website row against today's network statistics."""
-        statistics_path = self.statistics_path()
-        lines = self.read_finish_statistics(statistics_path)
+        filename = self.statistics_filename()
+        lines = self.read_finish_statistics(filename)
 
         order_number = self.clipboard_order_number(clipboard_text)
         requested_order = f"#{order_number}"
@@ -983,7 +973,7 @@ class AdminApp:
 
         if not part_found:
             raise RuntimeError(
-                f"Part {part_number} was not found in {statistics_path.name}"
+                f"Part {part_number} was not found in {filename}"
             )
         if order_match is None:
             raise FinishOrderValidationError(
@@ -1019,7 +1009,7 @@ class AdminApp:
         return {
             "order_id": requested_order,
             "customer_name": customer_name,
-            "statistics_path": str(statistics_path),
+            "statistics_path": filename,
         }
 
     def activate_finish_orders_browser(self, part_number: int) -> bool:
@@ -1365,15 +1355,6 @@ class AdminApp:
             self.finish_orders_cancel_event.clear()
             self.finish_orders_ignored_dropdowns = 0
 
-        statistics_path = self.statistics_path()
-        try:
-            if not statistics_path.is_file():
-                raise FileNotFoundError(statistics_path)
-        except OSError as error:
-            with self.finish_orders_lock:
-                self.finish_orders_active = False
-            print(f"! Today's network statistics file is unavailable: {error}")
-            return
 
         self._start_thread(
             lambda: self.finish_part_key_session(part_number),
@@ -1404,7 +1385,7 @@ class AdminApp:
                 daemon=True,
             )
             stop_key_thread.start()
-            print(f"* Network statistics: {self.statistics_path()}")
+            print(f"* AutoChecker statistics via HTTP: {self.statistics_filename()}")
             first_order_finished = self.activate_finish_orders_browser(part_number)
             if self.finish_orders_cancel_event.is_set():
                 return
@@ -1495,15 +1476,18 @@ class AdminApp:
             was_down = is_down
 
     def copy_with_retry(self, file_path: Path) -> None:
-        network_folder = Path(self.settings["NETWORK"]["downloads"])
-        destination = network_folder / file_path.name
+        from autochecker_network import NetworkAPIError, NetworkUnavailableError
+
         while not self.stop_event.is_set():
             try:
-                shutil.copy2(file_path, destination)
-                print(f"* Copied to second computer: {destination}")
+                self.network_client().upload_file(file_path, "Admin")
+                print(f"* Sent to main AutoChecker via HTTP: {file_path.name}")
                 return
-            except Exception as error:
-                print(f"! Copy failed: {error}; retrying in 5 seconds")
+            except (NetworkUnavailableError, NetworkAPIError) as error:
+                if isinstance(error, NetworkAPIError) and error.status < 500:
+                    print(f"! Upload rejected for {file_path.name}: {error}")
+                    return
+                print(f"! Upload failed: {error}; retrying in 5 seconds")
                 self.stop_event.wait(5)
 
     def send_pdf(self, file_path: Path) -> None:
@@ -1518,87 +1502,79 @@ class AdminApp:
                 continue
             try:
                 self.copy_with_retry(file_path)
+            except Exception as error:
+                print(f"! Cannot upload {file_path.name}: {error}")
             finally:
                 self.pdf_copy_jobs.task_done()
 
+    def network_client(self):
+        from autochecker_network import AutoCheckerNetworkClient
+
+        client = getattr(self.network_clients, "client", None)
+        if client is None:
+            settings = self.settings["NETWORK"]
+            token = str(settings["token"]).strip()
+            if not token:
+                raise ValueError(
+                    "Set NETWORK.token in Admin_settings.json to the main AutoChecker token"
+                )
+            client = AutoCheckerNetworkClient(
+                token,
+                str(settings["client_id"]).strip() or f"admin-{socket.gethostname()}",
+                preferred_server_id=str(settings["server_id"]).strip(),
+                timeout=float(settings["timeout_seconds"]),
+            )
+            self.network_clients.client = client
+        return client
+
     def copy_photo_from_network(self, order_id: str) -> int:
-        network_folder = Path(self.settings["NETWORK"]["photos"])
-        order_number = order_id.strip().lstrip("#")
-        normalized_order_id = f"#{order_number}"
-        order_pattern = re.compile(
-            rf"(?<!\d)#?{re.escape(order_number)}(?!\d)",
-            re.IGNORECASE,
-        )
-        image_extensions = {
-            ".bmp",
-            ".heic",
-            ".jpeg",
-            ".jfif",
-            ".jpg",
-            ".png",
-            ".tif",
-            ".tiff",
-            ".webp",
-        }
-        matched = 0
-        copied = 0
-
-        def raise_walk_error(error: OSError) -> None:
-            raise error
-
         try:
-            for folder, _subfolders, filenames in os.walk(
-                network_folder,
-                onerror=raise_walk_error,
-            ):
-                for filename in filenames:
-                    source = Path(folder) / filename
-                    if (
-                        source.suffix.casefold() not in image_extensions
-                        or order_pattern.search(filename) is None
-                    ):
-                        continue
-                    matched += 1
-                    try:
-                        shutil.copy2(source, self.desktop / source.name)
-                        copied += 1
-                    except Exception as error:
-                        print(f"! Cannot copy photo {source.name}: {error}")
+            client = self.network_client()
+            filenames = client.list_order_photos(order_id)
+            if not isinstance(filenames, list):
+                raise ValueError("Invalid photo list from AutoChecker")
         except Exception as error:
-            print(f"! Cannot search photos in {network_folder}: {error}")
+            print(f"! Cannot find photos for {order_id}: {error}")
             return 0
-        if copied:
-            print(f"* Photos copied for {normalized_order_id}: {copied}")
-        elif matched:
-            print(
-                f"! {matched} matching photo(s) found for "
-                f"{normalized_order_id}, but none could be copied"
-            )
-        else:
-            print(
-                f"! No photos found for {normalized_order_id} "
-                f"in {network_folder}"
-            )
+        if not filenames:
+            print(f"! No photos found for {order_id}")
+            return 0
+
+        number = re.escape(order_id.lstrip("#"))
+        copied = 0
+        for filename in filenames:
+            try:
+                if not isinstance(filename, str) or not re.fullmatch(
+                    rf"#?{number}(?:_[0-9]+)?\.(?:bmp|heic|jpe?g|jfif|png|tiff?|webp)",
+                    filename, re.I,
+                ):
+                    raise ValueError("Invalid photo filename from AutoChecker")
+                (self.desktop / filename).write_bytes(client.download_order_photo(filename))
+                copied += 1
+            except Exception as error:
+                print(f"! Cannot copy photo {filename!r}: {error}")
+        print(f"* Photos copied for {order_id}: {copied}")
         return copied
 
-    def statistics_path(self) -> Path:
-        today = datetime.now().strftime("%d.%m.%Y")
-        return Path(self.settings["NETWORK"]["statistics"]) / f"{today}.txt"
+    @staticmethod
+    def statistics_filename() -> str:
+        return f"{datetime.now():%d.%m.%Y}.txt"
+
+    def fetch_statistics_lines(self, filename: str, *, keepends: bool = False) -> list[str]:
+        snapshot = self.network_client().get_statistics_snapshot()
+        if snapshot.get("filename") != filename:
+            raise ValueError(f"AutoChecker returned statistics for a different date (expected {filename})")
+        content = snapshot["content"].lstrip("\ufeff")
+        if not content.strip():
+            raise FileNotFoundError(f"Today's statistics file is missing or empty on AutoChecker: {filename}")
+        return content.splitlines(keepends=keepends)
 
     def read_statistics_lines(self, *, keepends: bool = False) -> list[str] | None:
-        """Read today's statistics and expose the real network/filesystem error."""
-        stat_file = self.statistics_path()
         try:
-            return stat_file.read_text(encoding="utf-8").splitlines(
-                keepends=keepends
-            )
-        except FileNotFoundError as error:
-            print(f"! Statistics file is unavailable: {stat_file}: {error}")
-        except PermissionError as error:
-            print(f"! Access denied to statistics file: {stat_file}: {error}")
-        except OSError as error:
-            print(f"! Cannot open statistics file: {stat_file}: {error}")
-        return None
+            return self.fetch_statistics_lines(self.statistics_filename(), keepends=keepends)
+        except Exception as error:
+            print(f"! Cannot read AutoChecker statistics: {error}")
+            return None
 
     @staticmethod
     def print_completion_summary(
@@ -1695,25 +1671,11 @@ class AdminApp:
         return "not_found"
 
     def update_greenpo_statistics(self, order_id: str) -> bool:
-        stat_file = self.statistics_path()
-        lines = self.read_statistics_lines(keepends=True)
-        if lines is None:
-            return False
         try:
-            found = False
-            output: list[str] = []
-            for line in lines:
-                stripped = line.rstrip("\r\n")
-                status_suffix = statistics_order_suffix(stripped, order_id)
-                if status_suffix is not None:
-                    found = True
-                    if "cancelled" not in status_suffix.casefold():
-                        stripped += " Cancelled"
-                    line = stripped + "\n"
-                output.append(line)
-            if found:
-                stat_file.write_text("".join(output), encoding="utf-8")
-            return found
+            self.network_client().set_order_cancellation(
+                order_id, self.statistics_filename(), True
+            )
+            return True
         except Exception as error:
             print(f"! Cannot update statistics: {error}")
             return False
@@ -1744,8 +1706,7 @@ class AdminApp:
     def report_order_progress(self, order_ids: list[str]) -> None:
         """Report existing assembly/packing state without modifying statistics."""
         try:
-            with self.statistics_lock:
-                lines = self.read_statistics_lines(keepends=True)
+            lines = self.read_statistics_lines(keepends=True)
             if lines is None:
                 return
 
@@ -1776,104 +1737,40 @@ class AdminApp:
             print(f"! Cannot read order progress: {error}")
 
     def cancel_order_greenpo_manual(self, order_id: str) -> bool:
-        stat_file = self.statistics_path()
+        filename = self.statistics_filename()
         try:
-            with self.statistics_lock:
-                lines = self.read_statistics_lines(keepends=True)
-                if lines is None:
-                    return False
-                location = locate_statistics_order(lines, order_id)
-                if location is None:
-                    print(f"! Active order not found: {order_id}")
-                    return False
-
-                (
-                    line_index,
-                    _line_number,
-                    part_number,
-                    order_number,
-                    stripped,
-                    order_match,
-                ) = location
-                status_suffix = stripped[order_match.end():]
-                already_cancelled = "cancelled" in status_suffix.casefold()
-                assembled, packed = statistics_order_progress(status_suffix)
-
-                if not already_cancelled:
-                    original_line = lines[line_index]
-                    newline = (
-                        "\r\n"
-                        if original_line.endswith("\r\n")
-                        else "\n" if original_line.endswith("\n") else ""
-                    )
-                    lines[line_index] = f"{stripped} Cancelled{newline}"
-                    stat_file.write_text("".join(lines), encoding="utf-8")
-
+            client = self.network_client()
+            result = client.set_order_cancellation(order_id, filename, True)
             status_console = Console()
-
-            if not already_cancelled:
-                if not assembled:
+            if not result["previously_cancelled"]:
+                if result["assembled"]:
+                    self.print_order_progress_warnings(
+                        order_id, result["part"], result["position"],
+                        assembled=True, packed=result["packed"],
+                    )
+                else:
                     status_console.print(
                         f"[bold green]✓ Order {order_id} cancelled successfully.[/]"
                     )
-                else:
-                    self.print_order_progress_warnings(
-                        order_id,
-                        part_number,
-                        order_number,
-                        assembled=assembled,
-                        packed=packed,
-                    )
                 return True
 
-            removal_question = (
+            question = (
                 f"! Order {order_id} is already cancelled. "
                 "Remove cancellation? Enter y or n:"
             )
             if threading.current_thread() is threading.main_thread():
-                status_console.print(f"[bold yellow]{removal_question}[/]")
+                status_console.print(f"[bold yellow]{question}[/]")
                 try:
                     answer = input("> ").strip()
                 except (EOFError, KeyboardInterrupt):
                     answer = ""
             else:
-                answer = self.console_input.ask(removal_question) or ""
-
+                answer = self.console_input.ask(question) or ""
             if answer.casefold() not in {"y", "yes", "у"}:
                 print(f"* Cancellation kept for order {order_id}")
                 return True
 
-            with self.statistics_lock:
-                lines = self.read_statistics_lines(keepends=True)
-                if lines is None:
-                    return False
-                fresh_location = locate_statistics_order(lines, order_id)
-                if fresh_location is None:
-                    print(f"! Order not found while removing cancellation: {order_id}")
-                    return False
-
-                line_index, _, _, _, stripped, order_match = fresh_location
-                status_suffix = stripped[order_match.end():]
-                cleaned_suffix = re.sub(
-                    r"(?<!\S)Cancelled(?=\s|$)",
-                    "",
-                    status_suffix,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-                cleaned_suffix = " ".join(cleaned_suffix.split())
-                cleaned_suffix = f" {cleaned_suffix}" if cleaned_suffix else ""
-                original_line = lines[line_index]
-                newline = (
-                    "\r\n"
-                    if original_line.endswith("\r\n")
-                    else "\n" if original_line.endswith("\n") else ""
-                )
-                lines[line_index] = (
-                    f"{stripped[:order_match.end()]}{cleaned_suffix}{newline}"
-                )
-                stat_file.write_text("".join(lines), encoding="utf-8")
-
+            client.set_order_cancellation(order_id, filename, False)
             status_console.print(
                 f"[bold green]✓ Cancellation removed from order {order_id}.[/]"
             )
@@ -1888,15 +1785,21 @@ class AdminApp:
         spellings = ("ups access point", "ups acces point")
         return any(
             spelling in normalized
-            or fuzz.partial_ratio(spelling, normalized) >= 90
+            or (
+                len(normalized) >= len(spelling) - 2
+                and fuzz.partial_ratio(spelling, normalized) >= 90
+            )
             for spelling in spellings
         )
 
-    def notify_ups_access_point(self, order_number: str) -> None:
+    def notify_ups_access_point(
+        self, order_number: str, *, has_tracking: bool
+    ) -> None:
         Console().print(
             f"[bold cyan]! UPS Access Point detected for order {order_number}[/]"
         )
-        self.play_sound("ups")
+        if has_tracking:
+            self.play_sound("ups")
 
     def extract_order_numbers(
         self, pdf_path: Path, *, notify_access_points: bool = False
@@ -1907,8 +1810,8 @@ class AdminApp:
         seen_order_numbers: set[str] = set()
         ordered_order_numbers: list[str] = []
         pattern = re.compile(
-            r"(?m)^(#\d+)(?=[^#]*☐).*?type( STEALTH)?\s*\n(.*?)\s*☐"
-            r".*?(UPS|Zasilkovna|Postal)(.*?)(?=^#\d+|\Z)",
+            r"^(#\d+)(?=[^#]*☐).*?type( STEALTH)?\s*\n(.*?)\s*☐"
+            r".*?(UPS|Zasilkovna|Postal)(.*)",
             re.DOTALL,
         )
         try:
@@ -1919,14 +1822,21 @@ class AdminApp:
                         if order_number not in seen_order_numbers:
                             seen_order_numbers.add(order_number)
                             ordered_order_numbers.append(order_number)
-                    for order_number, stealth, name, delivery, tail in pattern.findall(text):
+                    for block in re.split(r"(?m)(?=^#\d+)", text):
+                        match = pattern.match(block)
+                        if match is None:
+                            continue
+                        order_number, stealth, name, delivery, tail = match.groups()
                         if order_number in seen_orders:
                             continue
                         seen_orders.add(order_number)
-                        if self.contains_ups_access_point(tail):
+                        if self.contains_ups_access_point(delivery + tail):
                             access_point_found = True
                             if notify_access_points:
-                                self.notify_ups_access_point(order_number)
+                                has_tracking = PDF_TRACKING_PATTERN.search(block) is not None
+                                self.notify_ups_access_point(
+                                    order_number, has_tracking=has_tracking
+                                )
                         delivery_groups[delivery].append([order_number, name.strip(), bool(stealth)])
         except Exception as error:
             print(f"! Cannot process PDF: {error}")
