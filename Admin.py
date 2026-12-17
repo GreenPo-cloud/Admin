@@ -84,7 +84,7 @@ from watchdog.observers import Observer
 
 BASE_DIR = Path(__file__).resolve().parent
 SETTINGS_PATH = BASE_DIR / "Admin_settings.json"
-CURRENT_VERSION = "3.22"
+CURRENT_VERSION = "3.23"
 RAW_REPOSITORY_URL = (
     "https://raw.githubusercontent.com/GreenPo-cloud/Admin/refs/heads/main"
 )
@@ -123,6 +123,12 @@ class FinishOrderValidationError(RuntimeError):
 STATISTICS_ANY_ORDER_PATTERN = re.compile(r"(?<!\S)#\d+(?=\s|$)")
 UPS_TRACKING_PATTERN = re.compile(r"^1ZR", re.IGNORECASE)
 PACKETA_TRACKING_PATTERN = re.compile(r"^Z\d{5,}(?=\s|$)", re.IGNORECASE)
+PDF_STACKED_HEADER = re.compile(
+    r"^[ \t]*(#\d+)[ \t]+[^\n☐]*?\btype(?:[ \t]+(STEALTH))?"
+    r"[ \t]+(UPS|Zasilkovna|Postal)\b[^\n]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+STATISTICS_FLAG_PATTERN = re.compile(r"(?<!\S)flag(?::(?:retail|retail_up))?(?=\s|$)", re.IGNORECASE)
 PDF_TRACKING_PATTERN = re.compile(
     r"(?<!\S)(?:1ZR[A-Z0-9]+|Z[0-9]{5,})(?=[\u2610\s-]|$)",
     re.IGNORECASE,
@@ -444,6 +450,7 @@ def statistics_prefix_fields(
 
 def statistics_order_progress(status_suffix: str) -> tuple[bool, bool]:
     """Return assembled/packed flags from text following an order number."""
+    status_suffix = STATISTICS_FLAG_PATTERN.sub("", status_suffix)
     change_markers = list(
         re.finditer(r"(?<!\w)Change(?!\w)", status_suffix, re.IGNORECASE)
     )
@@ -672,10 +679,22 @@ class AdminApp:
     def initialise_audio(self) -> None:
         try:
             pygame.mixer.init()
-            sound_paths = self.settings["PATHS"].get("sounds", {})
+            sound_paths = dict(self.settings["PATHS"].get("sounds", {}))
+            sound_paths.setdefault("ups", "ups.mp3")
             for name, path in sound_paths.items():
                 resolved = configured_path(path)
-                if resolved.exists():
+                if name == "ups" and not resolved.is_file():
+                    candidates = (BASE_DIR / "ups.mp3", BASE_DIR.parent / "AutoChecker" / "ups.mp3")
+                    resolved = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
+                    if not resolved.is_file():
+                        try:
+                            download_file(
+                                "https://raw.githubusercontent.com/GreenPo-cloud/AutoChecker/main/ups.mp3",
+                                resolved,
+                            )
+                        except Exception as error:
+                            print(f"! Cannot install UPS sound: {error}")
+                if resolved.is_file():
                     self.audio[name] = pygame.mixer.Sound(str(resolved))
                 else:
                     print(f"! Sound file not found: {resolved}")
@@ -706,7 +725,7 @@ class AdminApp:
             "* Watching Downloads for mpdf.pdf, qwe.pdf, qwez.pdf, "
             "change.pdf and change ORDER.pdf"
         )
-        print("* Commands: print part N | send part N | finish part N | cancel [#]1234567 | copy [#]1234567 | check | help | exit")
+        print("* Commands: print part N | send part N | finish part N | cancel [#]1234567 | copy [#]1234567 | flaq [#]1234567 | check | help | exit")
         self.console_loop()
 
     def start_push_listener(self) -> None:
@@ -852,7 +871,9 @@ class AdminApp:
             print("  Right Arrow    - next order; hold 2 seconds for automatic mode")
             print("  Space          - stop the finish cycle and automatic mode")
             print("cancel [#]1234567  - mark an order Cancelled")
-            print("copy [#]1234567    - copy matching photos to Desktop")
+            print("copy [#]1234567    - copy photos and show order contents")
+            print("flaq [#]1234567    - flag an order for assembly and packing")
+            print("flaq for retail [#]1234567 | flaq for retail_up [#]1234567")
             print("check               - check completion of today's orders")
             print("exit             - stop Admin")
             return
@@ -898,6 +919,14 @@ class AdminApp:
         copy_match = re.fullmatch(r"copy\s+#?(\d+)", command, re.IGNORECASE)
         if copy_match:
             self.copy_photo_from_network(f"#{copy_match.group(1)}")
+            return
+
+        flag_match = re.fullmatch(
+            r"flaq(?:\s+for\s+(retail_up|retail))?\s+#?([0-9]+)", command, re.IGNORECASE
+        )
+        if flag_match:
+            scope, number = flag_match.groups()
+            self.flag_order(f"#{number}", (scope or "").casefold())
             return
 
         print("! Unknown command. Type: help")
@@ -1527,7 +1556,48 @@ class AdminApp:
             self.network_clients.client = client
         return client
 
+    @staticmethod
+    def print_order_contents(order_id: str, lines: list[str]) -> None:
+        if not lines:
+            return
+        console = Console()
+        console.print(f"* Order {order_id} contents", markup=False)
+        for line in lines:
+            match = re.match(r"^(#[0-9a-fA-F]{6}) (.*)$", line)
+            if match:
+                console.print(match[2], style=match[1], markup=False, highlight=False)
+            else:
+                console.print(line, markup=False, highlight=False)
+
+    def flag_order(self, order_id: str, scope: str) -> bool:
+        try:
+            result = self.network_client().set_order_flag(order_id, self.statistics_filename(), scope)
+        except Exception as error:
+            print(f"! Cannot flag order {order_id}: {error}")
+            return False
+
+        messages = []
+        if scope != "retail_up":
+            if result["taken"]:
+                messages.append("already taken for assembly")
+            if result["assembled"]:
+                messages.append("already assembled")
+        if result["packed"]:
+            messages.append("already packed")
+        console = Console()
+        if messages:
+            for status in messages:
+                console.print(f"Flag set for {order_id}. Order was {status}.", style="#ff8000")
+        else:
+            console.print(f"Flag set for {order_id}.", style="green")
+        return True
+
     def copy_photo_from_network(self, order_id: str) -> int:
+        try:
+            client = self.network_client()
+            self.print_order_contents(order_id, client.get_order_contents(order_id))
+        except Exception as error:
+            print(f"! Cannot read contents for {order_id}: {error}")
         try:
             client = self.network_client()
             filenames = client.list_order_photos(order_id)
@@ -1672,9 +1742,10 @@ class AdminApp:
 
     def update_greenpo_statistics(self, order_id: str) -> bool:
         try:
-            self.network_client().set_order_cancellation(
+            result = self.network_client().set_order_cancellation(
                 order_id, self.statistics_filename(), True
             )
+            self.print_order_contents(order_id, result.get("contents", []))
             return True
         except Exception as error:
             print(f"! Cannot update statistics: {error}")
@@ -1743,7 +1814,7 @@ class AdminApp:
             result = client.set_order_cancellation(order_id, filename, True)
             status_console = Console()
             if not result["previously_cancelled"]:
-                if result["assembled"]:
+                if result["assembled"] or result["packed"]:
                     self.print_order_progress_warnings(
                         order_id, result["part"], result["position"],
                         assembled=True, packed=result["packed"],
@@ -1752,6 +1823,7 @@ class AdminApp:
                     status_console.print(
                         f"[bold green]✓ Order {order_id} cancelled successfully.[/]"
                     )
+                self.print_order_contents(order_id, result.get("contents", []))
                 return True
 
             question = (
@@ -1806,38 +1878,51 @@ class AdminApp:
     ) -> tuple[list[list], bool, list[str]]:
         delivery_groups = {"UPS": [], "Zasilkovna": [], "Postal": []}
         access_point_found = False
-        seen_orders: set[str] = set()
-        seen_order_numbers: set[str] = set()
-        ordered_order_numbers: list[str] = []
-        pattern = re.compile(
-            r"^(#\d+)(?=[^#]*☐).*?type( STEALTH)?\s*\n(.*?)\s*☐"
+        seen_orders = set()
+        ordered_order_numbers = []
+        legacy_order = re.compile(
+            r"^[ \t]*(#\d+)(?=[^#]*☐).*?type( STEALTH)?\s*\n(.*?)\s*☐"
             r".*?(UPS|Zasilkovna|Postal)(.*)",
             re.DOTALL,
         )
         try:
             with pdfplumber.open(pdf_path) as pdf:
-                for page in pdf.pages:
-                    text = page.extract_text() or ""
-                    for order_number in re.findall(r"(?<![\w#])#\d+(?!\d)", text):
-                        if order_number not in seen_order_numbers:
-                            seen_order_numbers.add(order_number)
-                            ordered_order_numbers.append(order_number)
-                    for block in re.split(r"(?m)(?=^#\d+)", text):
-                        match = pattern.match(block)
-                        if match is None:
-                            continue
-                        order_number, stealth, name, delivery, tail = match.groups()
-                        if order_number in seen_orders:
-                            continue
-                        seen_orders.add(order_number)
-                        if self.contains_ups_access_point(delivery + tail):
-                            access_point_found = True
-                            if notify_access_points:
-                                has_tracking = PDF_TRACKING_PATTERN.search(block) is not None
-                                self.notify_ups_access_point(
-                                    order_number, has_tracking=has_tracking
-                                )
-                        delivery_groups[delivery].append([order_number, name.strip(), bool(stealth)])
+                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+                if PDF_STACKED_HEADER.search(text):
+                    text = "\n".join(page.extract_text(layout=True) or "" for page in pdf.pages)
+            for block in re.split(r"(?m)(?=^[ \t]*#\d+(?=[ \t]|$))", text):
+                header = re.match(r"[ \t]*(#\d+)(?=[ \t]|$)", block)
+                if header and header[1] not in ordered_order_numbers:
+                    ordered_order_numbers.append(header[1])
+
+                notes = re.findall(r"(?m)^[ \t]*→[^\n]*", block)
+                block = re.sub(r"(?m)^[ \t]*→[^\n]*", "", block)
+                stacked = PDF_STACKED_HEADER.match(block)
+                if stacked:
+                    order_number, stealth, delivery = stacked.groups()
+                    tracking_text = block[stacked.end():].split("☐", 1)[0]
+                    details = tracking_text.strip().splitlines()
+                    name = details[0].strip() if details else ""
+                    if "✈" in name:
+                        name = re.split(r"[ \t]{4,}", name.split("✈", 1)[0].strip(), maxsplit=1)[0]
+                    delivery_text = stacked[0]
+                else:
+                    match = legacy_order.match(block)
+                    if match is None:
+                        continue
+                    order_number, stealth, name, delivery, tail = match.groups()
+                    delivery_text = delivery + tail
+                    tracking_text = block
+                if order_number in seen_orders:
+                    continue
+                seen_orders.add(order_number)
+                if any(self.contains_ups_access_point(value) for value in (delivery_text, *notes)):
+                    access_point_found = True
+                    tracking = PDF_TRACKING_PATTERN.search(tracking_text)
+                    if notify_access_points and tracking and UPS_TRACKING_PATTERN.match(tracking[0]):
+                        self.notify_ups_access_point(order_number, has_tracking=True)
+                delivery = next(group for group in delivery_groups if group.casefold() == delivery.casefold())
+                delivery_groups[delivery].append([order_number, " ".join(name.split()), bool(stealth)])
         except Exception as error:
             print(f"! Cannot process PDF: {error}")
             return [], False, []

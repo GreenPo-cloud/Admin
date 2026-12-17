@@ -715,6 +715,15 @@ class AutoCheckerNetworkClient:
             filename=filename, cancelled=cancelled,
         )
 
+    def set_order_flag(self, order_id: str, filename: str, scope: str = "") -> dict:
+        return self._order_request("/orders/flag", order_id=order_id, filename=filename, scope=scope)
+
+    def get_order_contents(self, order_id: str) -> list[str]:
+        number = order_id.lstrip("#")
+        if not number.isascii() or not number.isdigit():
+            raise ValueError("Invalid order number")
+        return self._json("GET", f"/orders/{number}/contents")["lines"]
+
     def list_order_photos(self, order_id: str) -> list[str]:
         number = order_id.lstrip("#")
         if not number.isascii() or not number.isdigit():
